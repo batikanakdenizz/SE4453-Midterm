@@ -1,6 +1,21 @@
 from unittest.mock import MagicMock, patch
 
 
+def test_health_returns_200(client):
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.get_json() == {"status": "ok"}
+
+
+def test_health_does_not_touch_the_database(client):
+    with patch("app.routes.health.get_connection") as mock_get_connection:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    mock_get_connection.assert_not_called()
+
+
 def test_hello_returns_200(client):
     mock_conn = MagicMock()
     mock_cur = MagicMock()
