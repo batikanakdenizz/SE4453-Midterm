@@ -1,59 +1,105 @@
-# SE4453 — Azure Hello App
+# azure-flask-keyvault-postgres
 
-Flask app with a `/hello` endpoint that connects to **Azure Database for PostgreSQL Flexible Server** using credentials pulled from **Azure Key Vault** via **Managed Identity**. Deployed on **Azure App Service** as a Docker container via **Azure Container Registry**.
+Flask API on **Azure App Service** that reads its PostgreSQL credentials from **Azure Key Vault** using a **system-assigned Managed Identity** — no secrets in the source, in app settings, or baked into the container image.
+
+[![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Flask](https://img.shields.io/badge/Flask-3.0.3-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Flexible%20Server-4169E1?logo=postgresql&logoColor=white)](https://learn.microsoft.com/azure/postgresql/flexible-server/)
+[![Docker](https://img.shields.io/badge/Docker-container-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![Azure](https://img.shields.io/badge/Azure-App%20Service-0078D4?logo=microsoftazure&logoColor=white)](https://learn.microsoft.com/azure/app-service/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+---
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    client([Client])
+    acr[("Azure Container<br/>Registry")]
+
+    subgraph app_service["Azure App Service"]
+        container["Docker container<br/>gunicorn :8000"]
+        mi(["System-assigned<br/>Managed Identity"])
+    end
+
+    kv["Azure Key Vault<br/>db-host · db-name<br/>db-user · db-password"]
+    pg[("PostgreSQL<br/>Flexible Server")]
+
+    client -->|"HTTPS GET /hello"| container
+    acr -.->|"image pull"| container
+    container --> mi
+    mi -->|"AAD token<br/>Key Vault Secrets User"| kv
+    kv -->|"secret values"| container
+    container -->|"psycopg2<br/>sslmode=require"| pg
 ```
-Client ──► App Service (Docker container)
-                │
-                ├── Managed Identity ──► Key Vault ──► db-host, db-name, db-user, db-password
-                │
-                └── psycopg2 ──► PostgreSQL Flexible Server (private, via VM SSH tunnel)
+
+The database has no public endpoint. During development it is reached through an SSH tunnel on a jump VM inside the same virtual network; App Service reaches it over VNet integration.
+
+## How the credential flow works
+
+1. App Service injects the identity endpoint into the container. `DefaultAzureCredential` picks it up automatically — locally the same call falls back to your `az login` session, so no code path differs between environments.
+2. That identity holds the **Key Vault Secrets User** role on the vault. Nothing else is granted; the app can read secrets and nothing more.
+3. `SecretClient.get_secret()` fetches `db-host`, `db-name`, `db-user` and `db-password`. Both the client and the resolved values are memoised with `functools.lru_cache`, so the vault is called four times per container lifetime rather than four times per request.
+4. `psycopg2.connect()` opens the connection with `sslmode="require"`.
+
+The only configuration the app needs is `KEY_VAULT_NAME`. Everything else is resolved at runtime.
+
+## API
+
+| Method | Path | Auth | Description |
+|--------|--------|------|-------------|
+| `GET` | `/hello` | none | Greeting plus the live PostgreSQL server version, proving the Key Vault → database path works end to end |
+
+```bash
+curl https://<your-app>.azurewebsites.net/hello
+```
+
+```json
+{
+  "message": "Hello from Azure App Service!",
+  "postgres_version": "PostgreSQL 16.0 on x86_64-pc-linux-gnu, compiled by gcc"
+}
 ```
 
 ## Project structure
 
 ```
+.
 ├── app/
-│   ├── __init__.py          # create_app() factory
-│   ├── config.py            # Config / TestingConfig classes
+│   ├── __init__.py           create_app() application factory
+│   ├── config.py             Config / DevelopmentConfig / TestingConfig
+│   ├── core/
+│   │   ├── db.py             psycopg2 connection built from Key Vault secrets
+│   │   └── keyvault.py       DefaultAzureCredential + SecretClient, lru_cache'd
 │   └── routes/
-│       ├── __init__.py      # blueprint registration
-│       └── health.py        # /hello endpoint
-├── core/
-│   ├── db.py                # psycopg2 connection via Key Vault secrets
-│   └── keyvault.py          # DefaultAzureCredential Key Vault client
+│       ├── __init__.py       blueprint registration
+│       └── health.py         GET /hello
 ├── tests/
-│   ├── conftest.py
-│   └── test_health.py
+│   ├── conftest.py           app / client fixtures
+│   └── test_health.py        /hello with the database mocked
 ├── Dockerfile
-├── init.sh                  # starts SSH + gunicorn inside container
-├── sshd_config              # SSH daemon config for Azure App Service
-├── .env.example
-├── CONTRIBUTING.md
+├── init.sh                   container entrypoint: sshd + gunicorn
+├── sshd_config               SSH daemon config required by App Service
+├── startup.txt               startup command for non-container App Service plans
 ├── requirements.txt
-├── startup.txt
-└── wsgi.py
+├── wsgi.py                   gunicorn entry point (wsgi:app)
+├── .env.example
+└── CONTRIBUTING.md
 ```
-
-## Git workflow (feature-based)
-
-| Branch                           | What it adds                                      |
-|----------------------------------|---------------------------------------------------|
-| `feature/flask-skeleton`         | Base Flask app, routes, tests                     |
-| `feature/keyvault-integration`   | Azure Key Vault client via Managed Identity       |
-| `feature/postgres-connection`    | PostgreSQL connection layer                       |
-| `feature/docker`                 | Dockerfile, SSH config, GitHub Actions CI/CD      |
 
 ## Local development
 
+Requires Python 3.11 and the Azure CLI. Your signed-in principal must hold **Key Vault Secrets User** on the target vault, otherwise `/hello` returns a 403 from Key Vault rather than a database error.
+
 ```bash
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env        # fill in KEY_VAULT_NAME
+
+cp .env.example .env             # set KEY_VAULT_NAME
 az login
+
 python wsgi.py
 curl http://localhost:8000/hello
 ```
@@ -63,3 +109,66 @@ curl http://localhost:8000/hello
 ```bash
 pytest tests/
 ```
+
+The database connection is mocked, so the suite runs offline — no Azure subscription, vault or PostgreSQL instance required.
+
+## Container
+
+```bash
+docker build -t azure-hello-app .
+docker run -p 8000:8000 -e KEY_VAULT_NAME=<your-vault> azure-hello-app
+```
+
+The image runs an SSH daemon on port 2222 alongside gunicorn on 8000. This is a platform requirement: the App Service **SSH console** for custom containers connects over that port, and it mandates the fixed `root:Docker!` credential seen in the `Dockerfile`. The port is never published to the internet — App Service terminates the SSH session inside its own authenticated tunnel — but note that running the image outside App Service starts that daemon too.
+
+## Deployment
+
+Build and push the image to Azure Container Registry:
+
+```bash
+az acr build --registry <registry> --image azure-hello-app:latest .
+```
+
+Point the Web App at the image and give it an identity that can read the vault:
+
+```bash
+az webapp config container set \
+  --name <app-name> --resource-group <rg> \
+  --docker-custom-image-name <registry>.azurecr.io/azure-hello-app:latest
+
+az webapp identity assign --name <app-name> --resource-group <rg>
+
+az role assignment create \
+  --assignee <principal-id-from-previous-command> \
+  --role "Key Vault Secrets User" \
+  --scope /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.KeyVault/vaults/<vault>
+
+az webapp config appsettings set \
+  --name <app-name> --resource-group <rg> \
+  --settings KEY_VAULT_NAME=<vault> WEBSITES_PORT=8000
+```
+
+`init.sh` is the image `CMD` and is what actually runs in the container deployment above. `startup.txt` holds the equivalent gunicorn command for a code-based (non-container) App Service plan, where it goes in the **Startup Command** field; it is unused by the Docker path.
+
+## Branching model
+
+Each feature was developed on its own branch and merged into `main`, mirroring the layers of the system:
+
+| Branch | What it adds |
+|--------|--------------|
+| `feature/flask-skeleton` | Application factory, blueprint routing, test suite |
+| `feature/keyvault-integration` | Key Vault client via `DefaultAzureCredential` |
+| `feature/postgres-connection` | PostgreSQL connection layer built on vault secrets |
+| `feature/docker` | Dockerfile, SSH configuration, deployment setup |
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit conventions.
+
+## Known limitations
+
+- **No connection pooling.** Each request opens a new connection, and the `with` block around it closes the transaction rather than the connection itself. Fine for a demo endpoint, not for sustained traffic.
+- **No dedicated liveness endpoint.** `/hello` reaches the database, so pointing an App Service health probe at it makes the app appear unhealthy whenever PostgreSQL is unreachable.
+- **No CI pipeline.** Tests run locally only; there is no automated build or deploy workflow yet.
+
+## License
+
+Released under the MIT License — see [LICENSE](LICENSE).
