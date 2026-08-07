@@ -53,11 +53,12 @@ pytest tests/
 ```
 
 The suite mocks the database connection, so it needs no Azure resources and no
-network access.
+network access. The same suite runs in CI against Python 3.11 and 3.12, followed
+by a container image build — see [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 ## Pull request checklist
 
-- [ ] Tests pass (`pytest tests/`)
+- [ ] Tests pass locally (`pytest tests/`) and CI is green
 - [ ] No secrets committed (no `.env`, no hardcoded credentials)
 - [ ] Branch is up to date with `main`
 - [ ] PR description explains *why*, not just *what*

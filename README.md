@@ -2,7 +2,8 @@
 
 Flask API on **Azure App Service** that reads its PostgreSQL credentials from **Azure Key Vault** using a **system-assigned Managed Identity** — no secrets in the source, in app settings, or baked into the container image.
 
-[![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![CI](https://github.com/batikanakdenizz/azure-flask-keyvault-postgres/actions/workflows/ci.yml/badge.svg)](https://github.com/batikanakdenizz/azure-flask-keyvault-postgres/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Flask](https://img.shields.io/badge/Flask-3.0.3-000000?logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Flexible%20Server-4169E1?logo=postgresql&logoColor=white)](https://learn.microsoft.com/azure/postgresql/flexible-server/)
 [![Docker](https://img.shields.io/badge/Docker-container-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
@@ -47,9 +48,18 @@ The only configuration the app needs is `KEY_VAULT_NAME`. Everything else is res
 
 ## API
 
-| Method | Path | Auth | Description |
-|--------|--------|------|-------------|
-| `GET` | `/hello` | none | Greeting plus the live PostgreSQL server version, proving the Key Vault → database path works end to end |
+| Method | Path | Touches the database | Description |
+|--------|-----------|:---:|-------------|
+| `GET` | `/health` | no | Liveness probe. Answers whether the process can serve requests — point the App Service health check here |
+| `GET` | `/hello` | yes | Readiness check. Returns the live PostgreSQL server version, proving the Key Vault → database path works end to end |
+
+```bash
+curl https://<your-app>.azurewebsites.net/health
+```
+
+```json
+{ "status": "ok" }
+```
 
 ```bash
 curl https://<your-app>.azurewebsites.net/hello
@@ -62,23 +72,31 @@ curl https://<your-app>.azurewebsites.net/hello
 }
 ```
 
+`/health` is deliberately dependency-free. Pointing a health probe at `/hello`
+would recycle a healthy instance every time PostgreSQL became briefly
+unreachable.
+
 ## Project structure
 
 ```
 .
+├── .github/workflows/
+│   └── ci.yml                tests on 3.11 / 3.12, then a container build
 ├── app/
 │   ├── __init__.py           create_app() application factory
 │   ├── config.py             Config / DevelopmentConfig / TestingConfig
 │   ├── core/
-│   │   ├── db.py             psycopg2 connection built from Key Vault secrets
+│   │   ├── db.py             psycopg2 connection from vault secrets, closed on exit
 │   │   └── keyvault.py       DefaultAzureCredential + SecretClient, lru_cache'd
 │   └── routes/
 │       ├── __init__.py       blueprint registration
-│       └── health.py         GET /hello
+│       └── health.py         GET /health, GET /hello
 ├── tests/
 │   ├── conftest.py           app / client fixtures
-│   └── test_health.py        /hello with the database mocked
+│   ├── test_db.py            connection lifecycle and TLS settings
+│   └── test_health.py        both routes, with the database mocked
 ├── Dockerfile
+├── .dockerignore
 ├── init.sh                   container entrypoint: sshd + gunicorn
 ├── sshd_config               SSH daemon config required by App Service
 ├── startup.txt               startup command for non-container App Service plans
@@ -101,7 +119,8 @@ cp .env.example .env             # set KEY_VAULT_NAME
 az login
 
 python wsgi.py
-curl http://localhost:8000/hello
+curl http://localhost:8000/health   # no Azure resources needed
+curl http://localhost:8000/hello    # requires the vault and the database
 ```
 
 ## Tests
@@ -146,6 +165,10 @@ az role assignment create \
 az webapp config appsettings set \
   --name <app-name> --resource-group <rg> \
   --settings KEY_VAULT_NAME=<vault> WEBSITES_PORT=8000
+
+az webapp config set \
+  --name <app-name> --resource-group <rg> \
+  --health-check-path /health
 ```
 
 `init.sh` is the image `CMD` and is what actually runs in the container deployment above. `startup.txt` holds the equivalent gunicorn command for a code-based (non-container) App Service plan, where it goes in the **Startup Command** field; it is unused by the Docker path.
@@ -163,11 +186,20 @@ Each feature was developed on its own branch and merged into `main`, mirroring t
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit conventions.
 
+## Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and pull request against `main`:
+
+1. The test suite on Python 3.11 and 3.12.
+2. A container image build, gated on those tests passing, so a broken `Dockerfile` surfaces in CI rather than during a deployment.
+
+No registry push and no Azure credentials are involved — the workflow only proves the image builds.
+
 ## Known limitations
 
-- **No connection pooling.** Each request opens a new connection, and the `with` block around it closes the transaction rather than the connection itself. Fine for a demo endpoint, not for sustained traffic.
-- **No dedicated liveness endpoint.** `/hello` reaches the database, so pointing an App Service health probe at it makes the app appear unhealthy whenever PostgreSQL is unreachable.
-- **No CI pipeline.** Tests run locally only; there is no automated build or deploy workflow yet.
+- **No connection pooling.** Each request opens and closes its own connection. Correct, but it pays the TLS handshake every time; a pooler such as PgBouncer or `psycopg2.pool` would be the next step under real traffic.
+- **Secrets are cached for the container's lifetime.** `lru_cache` means a rotated Key Vault secret is not picked up until the instance restarts.
+- **No automated deployment.** CI verifies the build; publishing the image to ACR and updating the Web App is still a manual step.
 
 ## License
 
