@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify
 
-from core.db import get_connection
+from app.core.db import get_connection
 
 health_bp = Blueprint("health", __name__)
 

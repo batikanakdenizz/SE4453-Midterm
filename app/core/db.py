@@ -1,6 +1,6 @@
 import psycopg2
 
-from core.keyvault import get_secret
+from app.core.keyvault import get_secret
 
 
 def get_connection():
