@@ -1,5 +1,25 @@
 # Contributing
 
+## Prerequisites
+
+- Python 3.11
+- Docker (only if you are changing the image or its entrypoint)
+- Azure CLI, signed in with `az login`
+- The **Key Vault Secrets User** role on the target vault, if you intend to run
+  the app rather than only the tests
+
+## Project layout
+
+| Path | What lives there |
+|------|------------------|
+| `app/routes/` | Blueprints and HTTP handlers |
+| `app/core/` | Key Vault client and PostgreSQL connection code |
+| `app/config.py` | Configuration classes selected by `create_app(config_name)` |
+| `tests/` | pytest suite; the database is mocked |
+
+Anything that talks to an Azure service belongs in `app/core/`, not in a route.
+Routes should stay thin enough to test without touching the network.
+
 ## Branching strategy
 
 `main` must always be deployable. Never commit directly to `main`.
@@ -31,6 +51,9 @@ source .venv/bin/activate       # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 pytest tests/
 ```
+
+The suite mocks the database connection, so it needs no Azure resources and no
+network access.
 
 ## Pull request checklist
 
